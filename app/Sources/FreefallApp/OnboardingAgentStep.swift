@@ -10,11 +10,13 @@ enum KeyCheckPhase: Equatable {
 
 /// Step 1, Agent: accounts already signed in on this Mac first ("Use
 /// ChatGPT"), then Configure manually (a key into the login Keychain,
-/// checked before it is saved, or Ollama on this Mac), then the Demo model.
+/// checked before it is saved, a custom OpenAI-compatible endpoint, or
+/// Ollama on this Mac), then the Demo model.
 extension OnboardingView {
     static let manualProviders: [(value: String, title: String)] = [
         ("OpenAI", "OpenAI"), ("Anthropic", "Anthropic"), ("Gemini", "Gemini"),
         ("OpenRouter", "OpenRouter"), ("Local", "Ollama"),
+        (CustomServer.name, CustomServer.name),
     ]
 
     var chosen: BrainLaunch.Provider { BrainLaunch.provider(named: state.provider) }
@@ -34,6 +36,9 @@ extension OnboardingView {
     /// Who receives data with this provider, from the same rule as the
     /// disclosure (Live off, as it is during setup).
     func dataLine(_ provider: String) -> String {
+        if provider == CustomServer.name {
+            return state.customLLM.map { "Data goes to \($0.recipient)" } ?? "Enter an LLM endpoint and model to continue"
+        }
         let model = provider == state.provider ? state.model : BrainLaunch.provider(named: provider).defaultModel
         let r = Disclosure.recipients(provider: provider, model: model, liveProvider: nil,
                                       openAIKey: state.keyIsSaved("OPENAI_API_KEY"),
@@ -181,7 +186,10 @@ extension OnboardingView {
                 VStack(alignment: .leading, spacing: 10) {
                     OBSegments(label: "Provider", options: Self.manualProviders,
                                selection: Binding(get: { state.provider }, set: { pick($0) }))
-                    if Self.manualProviders.contains(where: { $0.value == state.provider }) {
+                    if state.provider == CustomServer.name {
+                        OnboardingCustomLLM(state: state)
+                        Text(dataLine(state.provider)).font(.system(.callout, weight: .semibold)).foregroundStyle(OB.ink)
+                    } else if Self.manualProviders.contains(where: { $0.value == state.provider }) {
                         if state.provider == "Local" {
                             Text("Ollama on this Mac. No key, no cloud. Install Ollama and pull the model once; Freefall never downloads it for you.")
                                 .font(.callout).foregroundStyle(OB.ink2).fixedSize(horizontal: false, vertical: true)
@@ -299,5 +307,131 @@ extension OnboardingView {
         defer { session.finishTasksAndInvalidate() }
         guard let (_, response) = try? await session.data(for: request) else { return nil }
         return (response as? HTTPURLResponse)?.statusCode
+    }
+}
+
+/// The custom OpenAI-compatible LLM editor shown on the Agent step.
+/// It saves the same settings as Settings > Models > Custom.
+struct OnboardingCustomLLM: View {
+    @ObservedObject var state: AppState
+    @Environment(\.onboardingStatic) private var isStatic
+    @ViewState private var endpoint: String
+    @ViewState private var model: String
+    @ViewState private var key = ""
+    @ViewState private var failed = false
+    @ViewState private var confirmHTTP = false
+
+    init(state: AppState) {
+        self.state = state
+        _endpoint = ViewState(initialValue: state.customLLM?.baseURL ?? "")
+        _model = ViewState(initialValue: state.customLLM?.model ?? "")
+    }
+
+    private var server: CustomServer? { CustomServer(service: .llm, endpoint: endpoint, model: model) }
+    private var savedKey: Bool {
+        guard let server else { return false }
+        return state.keyIsSaved(server.account)
+    }
+    private var dirty: Bool { server != state.customLLM || !key.isEmpty }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            fieldRow("Endpoint") {
+                Group {
+                    if isStatic {
+                        OBFieldLook(text: endpoint.isEmpty ? "https://relay.fast/v1" : endpoint,
+                                    placeholder: endpoint.isEmpty, mono: true)
+                    } else {
+                        TextField("", text: $endpoint, prompt: Text(verbatim: "https://relay.fast/v1"))
+                            .textFieldStyle(.roundedBorder)
+                            .font(.system(.body, design: .monospaced))
+                    }
+                }
+                .obControl("Custom LLM endpoint", hint: "OpenAI-compatible base URL, for example https://relay.fast/v1")
+                .onChange(of: endpoint) { previous, _ in
+                    if CustomServer.address(previous, for: .llm) != nil { key = "" }
+                    failed = false
+                }
+            }
+            fieldRow("Model") {
+                Group {
+                    if isStatic {
+                        OBFieldLook(text: model, placeholder: model.isEmpty, mono: true)
+                    } else {
+                        TextField("", text: $model, prompt: Text("Model ID"))
+                            .textFieldStyle(.roundedBorder)
+                            .font(.system(.body, design: .monospaced))
+                    }
+                }
+                .obControl("Custom LLM model", hint: "The model ID at this endpoint, for example gpt-6-astra")
+            }
+            fieldRow("API key") {
+                Group {
+                    if isStatic {
+                        OBFieldLook(text: key.isEmpty ? (savedKey ? "Saved in Keychain" : "Optional") : String(repeating: "•", count: min(key.count, 12)),
+                                    placeholder: key.isEmpty && !savedKey)
+                    } else {
+                        SecureField("", text: $key, prompt: Text(savedKey ? "Saved in Keychain · type to replace" : "Optional"))
+                            .textFieldStyle(.roundedBorder)
+                    }
+                }
+                .obControl("Custom LLM API key", hint: "Optional key for this endpoint. It stays in your login Keychain.")
+            }
+            HStack(spacing: 10) {
+                Button("Save and use") {
+                    if server?.insecure == true { confirmHTTP = true } else { save() }
+                }
+                .buttonStyle(OBSecondaryButton())
+                .disabled(server == nil || !dirty)
+                .obControl("Save custom LLM", hint: "Saves this endpoint, model and optional key for the custom provider")
+                if let saved = state.customLLM {
+                    OBStatusTag(on: true, onText: "Saved: \(saved.recipient)")
+                        .obLabel("Custom LLM saved for \(saved.recipient)")
+                }
+            }
+            if !endpoint.isEmpty && CustomServer.address(endpoint, for: .llm) == nil {
+                Text("Enter an HTTP or HTTPS URL without login details, a query or a fragment.")
+                    .font(.callout).foregroundStyle(OB.accentText)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else if server?.insecure == true {
+                Text("HTTP sends data and any key without encryption. Use HTTPS when available.")
+                    .font(.callout).foregroundStyle(OB.accentText)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            if failed {
+                Text("Could not save to Keychain. Try again.")
+                    .font(.callout).foregroundStyle(OB.accentText)
+            }
+            Text("OpenAI-compatible base URL, such as https://relay.fast/v1. The key is optional and stays in your login Keychain.")
+                .font(.callout).foregroundStyle(OB.ink2)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .onChange(of: state.customLLM) { _, saved in
+            if let saved { endpoint = saved.baseURL; model = saved.model }
+        }
+        .alert("Use unencrypted HTTP?", isPresented: $confirmHTTP) {
+            Button("Cancel", role: .cancel) {}
+            Button("Use HTTP") { save() }
+        } message: {
+            Text("Traffic to \(server?.recipient ?? "") can be read in transit, including your API key.")
+        }
+    }
+
+    private func fieldRow<Content: View>(_ label: String, @ViewBuilder field: () -> Content) -> some View {
+        HStack(spacing: 10) {
+            Text(label).font(.system(.callout, weight: .semibold)).foregroundStyle(OB.ink2)
+                .frame(width: 78, alignment: .leading)
+            field()
+        }
+    }
+
+    private func save() {
+        guard let server else { return }
+        let token = key.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard state.saveServer(server, key: token, remove: false) else { failed = true; return }
+        endpoint = server.baseURL
+        model = server.model
+        key = ""
+        failed = false
     }
 }

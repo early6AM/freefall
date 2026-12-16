@@ -102,3 +102,17 @@ import Testing
     #expect(OnboardingView.demoLine.hasPrefix("Demo runs on this Mac and never acts."))
     #expect(!OnboardingView.demoLine.contains("Nothing leaves"))
 }
+
+@Test func onboardingAlwaysOffersTheCustomProvider() {
+    #expect(OnboardingView.manualProviders.contains { $0.value == CustomServer.name })
+}
+
+@MainActor
+@Test func onboardingWaitsForACustomEndpointBeforeItContinues() throws {
+    let state = onboardingState()
+    let view = OnboardingView(state: state)
+    state.chooseModel(CustomServer.name)
+    #expect(!view.primaryEnabled)
+    state.customLLM = try #require(CustomServer(service: .llm, endpoint: "https://relay.fast/v1", model: "gpt-6-astra"))
+    #expect(view.primaryEnabled)
+}

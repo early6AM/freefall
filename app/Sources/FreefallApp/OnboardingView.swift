@@ -135,6 +135,7 @@ struct OnboardingView: View {
 
     var primaryEnabled: Bool {
         switch flow.step {
+        case .agent: return !(state.isCustom && state.customLLM == nil)
         case .share: return !(state.captureMode == .app && state.sharedApp == nil)
         case .practice: return flow.canFinish(facts)
         default: return true
@@ -143,6 +144,10 @@ struct OnboardingView: View {
 
     var primaryHint: String {
         switch flow.step {
+        case .agent:
+            if state.isCustom && state.customLLM == nil { return "Save the custom LLM endpoint and model first" }
+            var f = flow
+            return f.next(facts) ? "Goes to \(f.step.name)" : "Goes to the next step"
         case .share: return "Agrees to what is sent and to whom, then goes on. Nothing is sent before this."
         case .practice: return "Finishes setup. You can change all of this in Settings."
         case .permissions: return "Goes to Voice"
